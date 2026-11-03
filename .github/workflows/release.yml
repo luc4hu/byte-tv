@@ -15,7 +15,9 @@ jobs:
             platform: windows
           - os: macos-latest
             platform: macos
-          - os: ubuntu-latest
+          # electron-installer-redhat is incompatible with RPM 4.20+ build directories.
+          # https://github.com/electron-userland/electron-installer-redhat/issues/343
+          - os: ubuntu-24.04
             platform: linux
 
     runs-on: ${{ matrix.os }}
@@ -33,7 +35,10 @@ jobs:
 
       - name: Install RPM tools (Linux)
         if: matrix.platform == 'linux'
-        run: sudo apt-get install -y rpm
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y rpm
+          rpmbuild --version
 
       - name: Install dependencies
         run: npm ci
