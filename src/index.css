@@ -291,6 +291,16 @@ main {
   font-size: 14px;
 }
 
+.playback-error-toast {
+  pointer-events: auto;
+  gap: 8px;
+}
+
+.playback-error-toast p {
+  margin: 0;
+  font-size: 14px;
+}
+
 #channel-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));

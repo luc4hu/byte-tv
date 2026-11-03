@@ -26,6 +26,7 @@ export default function App() {
   const [visibleUrls, setVisibleUrls] = useState<string[]>([]);
   const [historyUrls, setHistoryUrls] = useState<string[]>([]);
   const [nowPlayingToast, setNowPlayingToast] = useState<string | null>(null);
+  const [playbackError, setPlaybackError] = useState<string | null>(null);
   const [viewMode, setViewMode] = useState<ViewMode>('channels');
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
@@ -36,6 +37,7 @@ export default function App() {
   const searchInputRef = useRef<HTMLInputElement>(null);
   const playbackTrailRef = useRef<{ urls: string[]; index: number }>({ urls: [], index: -1 });
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const playbackRequestRef = useRef(0);
   // Search active in the categories view before drilling in, restored on drill-out
   const savedCategorySearchRef = useRef('');
   const channelByUrl = useMemo(() => new Map(allChannels.map(ch => [ch.stream_url, ch])), [allChannels]);
@@ -218,22 +220,28 @@ export default function App() {
   }, []);
 
   const playChannel = useCallback((streamUrl: string, skipHistory = false) => {
-    void window.electronAPI.playChannel(streamUrl, skipHistory).catch(error => {
+    const request = ++playbackRequestRef.current;
+    if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
+    setNowPlayingToast(null);
+    setPlaybackError(null);
+    void window.electronAPI.playChannel(streamUrl, skipHistory).then(() => {
+      if (!skipHistory) {
+        setHistoryUrls(prev => [streamUrl, ...prev.filter(u => u !== streamUrl)]);
+      }
+      if (request !== playbackRequestRef.current) return;
+      const channel = channelByUrl.get(streamUrl);
+      if (channel) {
+        setNowPlayingToast(channel.name);
+        toastTimerRef.current = setTimeout(() => setNowPlayingToast(null), 2500);
+      }
+    }).catch(error => {
       void window.electronAPI.logFromRenderer('error', `play channel: ${String(error)}`);
+      if (request !== playbackRequestRef.current) return;
+      // Electron prefixes errors crossing IPC; show the actionable player message.
+      const message = String(error);
+      const start = message.indexOf('Could not launch ');
+      setPlaybackError(start >= 0 ? message.slice(start) : 'Could not start playback. See Settings → Logs for details.');
     });
-    const channel = channelByUrl.get(streamUrl);
-    if (channel) {
-      setNowPlayingToast(channel.name);
-      if (toastTimerRef.current) clearTimeout(toastTimerRef.current);
-      toastTimerRef.current = setTimeout(() => setNowPlayingToast(null), 2500);
-    }
-    if (!skipHistory) {
-      setHistoryUrls(prev => {
-        const next = prev.filter(u => u !== streamUrl);
-        next.unshift(streamUrl);
-        return next;
-      });
-    }
   }, [channelByUrl]);
 
   const handlePlayChannel = useCallback((streamUrl: string, skipHistory = false) => {
@@ -452,6 +460,12 @@ export default function App() {
         <div className="now-playing-toast" role="status" aria-live="polite">
           <span>Now playing</span>
           <strong>{nowPlayingToast}</strong>
+        </div>
+      )}
+      {playbackError && (
+        <div className="now-playing-toast playback-error-toast" role="alert">
+          <p>{playbackError}</p>
+          <button onClick={() => setPlaybackError(null)}>Dismiss</button>
         </div>
       )}
     </>

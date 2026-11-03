@@ -6,6 +6,7 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import started from 'electron-squirrel-startup';
 import { runMigrations } from './migrations';
+import { clearVlcExecutableCache, resolveVlcExecutable } from './player-executable';
 import type { StreamCheckResult } from './types';
 import {
   logInfo,
@@ -351,6 +352,24 @@ function settingFlags(key: string): string[] {
   return flagsStr.trim() ? flagsStr.trim().split(/\s+/) : [];
 }
 
+function waitForPlayerSpawn(child: ChildProcess, player: string): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const onSpawn = () => {
+      child.removeListener('error', onError);
+      resolve();
+    };
+    const onError = (error: NodeJS.ErrnoException) => {
+      child.removeListener('spawn', onSpawn);
+      const hint = error.code === 'ENOENT'
+        ? `Check that ${player} is installed${player === 'mpv' ? ' and available on PATH' : ''}.`
+        : 'See Settings → Logs for details.';
+      reject(new Error(`Could not launch ${player}. ${hint}`));
+    };
+    child.once('spawn', onSpawn);
+    child.once('error', onError);
+  });
+}
+
 async function playMpv(url: string) {
   const flags = settingFlags('mpv_flags');
 
@@ -381,22 +400,28 @@ async function playMpv(url: string) {
   mpvChild.on('error', (e) => logError('[mpv:spawn]', e.message));
   mpvChild.on('exit', (code, signal) => logInfo('[mpv:exit]', `code=${code} signal=${signal ?? 'none'}`));
   mpvChild.unref();
+  await waitForPlayerSpawn(mpvChild, 'mpv');
 }
 
-function playVlc(url: string) {
+async function playVlc(url: string) {
   const flags = settingFlags('vlc_flags');
+  const executable = await resolveVlcExecutable();
   // '--one-instance' forwards the URL to a running VLC, replacing the current
   // item (--playlist-enqueue defaults off). '--' stops option parsing so a URL
   // starting with '-' can't inject options. With one-instance this spawned
   // child is short-lived (it hands off and exits), so there's no persistent
   // process to track — VLC runs as an independent app and is not managed on quit.
   const args = [...flags, '--one-instance', '--', url];
-  logInfo('[vlc]', args.join(' '));
-  const child = spawn('vlc', args, { detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
+  logInfo('[vlc]', executable, args.join(' '));
+  const child = spawn(executable, args, { detached: true, stdio: ['ignore', 'ignore', 'pipe'] });
   child.stderr?.on('data', (d) => logWarn('[vlc:stderr]', d.toString().trimEnd()));
-  child.on('error', (e) => logError('[vlc:spawn]', e.message));
+  child.on('error', (e) => {
+    clearVlcExecutableCache();
+    logError('[vlc:spawn]', e.message);
+  });
   child.on('exit', (code, signal) => logInfo('[vlc:exit]', `code=${code} signal=${signal ?? 'none'}`));
   child.unref();
+  await waitForPlayerSpawn(child, 'VLC');
 }
 
 interface ProcResult {
@@ -855,6 +880,13 @@ function registerIPC() {
   });
 
   ipcMain.handle('channels:play', async (_event, url: string, skipHistory = false) => {
+    const player = (db.prepare('SELECT value FROM settings WHERE key = ?').get('video_player') as { value: string } | undefined)?.value || 'mpv';
+    if (player === 'vlc') {
+      await playVlc(url);
+    } else {
+      await playMpv(url);
+    }
+
     if (!skipHistory) {
       db.prepare(`
         INSERT INTO history (stream_url, last_played)
@@ -863,12 +895,6 @@ function registerIPC() {
       `).run(url, Date.now());
     }
 
-    const player = (db.prepare('SELECT value FROM settings WHERE key = ?').get('video_player') as { value: string } | undefined)?.value || 'mpv';
-    if (player === 'vlc') {
-      playVlc(url);
-    } else {
-      await playMpv(url);
-    }
   });
 
   // History
