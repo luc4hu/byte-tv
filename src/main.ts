@@ -1,4 +1,4 @@
-import { app, BrowserWindow, ipcMain, Menu, net, shell } from 'electron';
+import { app, BrowserWindow, ipcMain, Menu, net, powerMonitor, shell } from 'electron';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { createConnection } from 'node:net';
 import fs from 'node:fs';
@@ -340,7 +340,7 @@ function mpvCommand(args: string[]): Promise<boolean> {
   });
 }
 
-async function stopMpv() {
+function stopMpv() {
   if (mpvChild && !mpvChild.killed) {
     try { mpvChild.kill(); } catch (e) { logWarn('[mpv:kill]', e); }
   }
@@ -382,7 +382,7 @@ async function playMpv(url: string) {
 
   // mpv not running or IPC failed — spawn a new instance.
   // '--' stops option parsing so a stream URL starting with '-' can't inject mpv options.
-  await stopMpv();
+  stopMpv();
   const args = [...flags, '--input-ipc-server=' + mpvSocketPath(), '--', url];
   logInfo('[mpv]', args.join(' '));
   mpvChild = spawn('mpv', args, { detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
@@ -1007,11 +1007,7 @@ function registerIPC() {
     }
   });
 
-  ipcMain.handle('streamcheck:cancel', () => {
-    streamCheckCancelled = true;
-    streamCheckChild?.kill('SIGKILL');
-    streamCheckAbort?.abort();
-  });
+  ipcMain.handle('streamcheck:cancel', cancelStreamCheck);
 
   // Logging
   ipcMain.handle('logs:get', () => getLogs());
@@ -1096,7 +1092,31 @@ function createLogsWindow() {
   }
 }
 
+function cancelStreamCheck() {
+  streamCheckCancelled = true;
+  streamCheckChild?.kill('SIGKILL');
+  streamCheckAbort?.abort();
+}
+
+// The session manager can stop Chromium's helpers before MPV replies.
+// Skip the async quit handshake even if a normal quit is already in flight.
+function exitForShutdown() {
+  if (quitState === 'exiting') return;
+  quitState = 'exiting';
+  try {
+    cancelStreamCheck();
+    stopMpv();
+  } finally {
+    app.exit(0);
+  }
+}
+
 app.on('ready', () => {
+  if (process.platform === 'linux') {
+    powerMonitor.on('shutdown', exitForShutdown);
+    process.on('SIGTERM', exitForShutdown);
+  }
+
   const t0 = Date.now();
 
   initLogger(path.join(app.getPath('userData'), 'logs'));
@@ -1136,24 +1156,23 @@ app.on('activate', () => {
   }
 });
 
-// Electron doesn't await async 'before-quit' listeners, so block the first
-// quit, run the mpv shutdown, then quit for real.
-let mpvShutdownDone = false;
+// Normal quits give MPV a chance to save playback state over IPC.
+let quitState: 'running' | 'waiting' | 'exiting' = 'running';
 app.on('before-quit', (event) => {
-  if (mpvShutdownDone) return;
+  if (quitState === 'exiting') return;
   event.preventDefault();
-  // ffprobe/ffmpeg children aren't detached but would still outlive the parent
-  // on Linux — kill any in-flight check explicitly.
-  streamCheckCancelled = true;
-  streamCheckChild?.kill('SIGKILL');
-  (async () => {
-    // Try graceful IPC shutdown first, then fall back to kill
-    const sent = await mpvCommand(['quit']).catch(() => false);
-    if (!sent) {
-      await stopMpv();
-    }
-  })().finally(() => {
-    mpvShutdownDone = true;
+  if (quitState === 'waiting') return;
+  quitState = 'waiting';
+  cancelStreamCheck();
+
+  // Bound the entire handshake, including a socket that keeps sending events.
+  const finish = (sent: boolean) => {
+    clearTimeout(deadline);
+    if (quitState !== 'waiting') return;
+    quitState = 'exiting';
+    if (!sent) stopMpv();
     app.quit();
-  });
+  };
+  const deadline = setTimeout(() => finish(false), 2000);
+  void mpvCommand(['quit']).then(finish, () => finish(false));
 });
