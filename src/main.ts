@@ -516,9 +516,14 @@ const REDIRECT_PROBE_TIMEOUT_MS = 5000;
 // even on single-connection accounts — verified with a stream open alongside.
 const REDIRECT_PROBE_CONCURRENCY = 10;
 
-// Returns a final result when the redirect alone settles the check, or null
-// when the stream has to be decoded by checkStream.
-async function probeRedirect(url: string, signal: AbortSignal): Promise<StreamCheckResult | null> {
+// Signed redirect targets are single-run hints. Don't persist them or
+// trust them after a long wait in the sequential decode queue.
+interface RedirectTarget {
+  target: string;
+  expires: number;
+}
+
+async function probeRedirect(url: string, signal: AbortSignal): Promise<StreamCheckResult | RedirectTarget | null> {
   if (!/^https?:\/\//i.test(url)) return { streamUrl: url, status: 'offline', error: 'unsupported url' };
   const t0 = Date.now();
   let result: StreamCheckResult | null;
@@ -534,40 +539,47 @@ async function probeRedirect(url: string, signal: AbortSignal): Promise<StreamCh
     const location = res.headers.get('location') ?? '';
     if (res.status >= 300 && res.status < 400 && BLANK_PLACEHOLDER_RE.test(location)) {
       result = { streamUrl: url, status: 'blank', error: 'placeholder redirect' };
+    } else if (location && [301, 302, 303, 307, 308].includes(res.status)) {
+      const target = new URL(location, url);
+      if (!['http:', 'https:'].includes(target.protocol) || target.username || target.password) return null;
+      return { target: target.href, expires: Date.now() + 30_000 };
     } else if (res.status >= 400) {
       result = { streamUrl: url, status: 'offline', error: `http ${res.status}` };
     } else {
       result = null;
     }
-  } catch (e) {
+  } catch {
     if (signal.aborted) return null;
     // Timeouts/network errors are left to the full check, which has its own
     // timeouts and reports the failure properly.
-    logDebug('[streamcheck:probe]', `${url} failed: ${String(e)}`);
+    logDebug('[streamcheck:probe]', 'redirect probe failed, falling back to FFmpeg');
     return null;
   }
-  if (result) logInfo('[streamcheck]', `${url} -> ${result.status} (${result.error}) in ${Date.now() - t0}ms`);
+  if (result) logInfo('[streamcheck]', `${result.status} (${result.error}) in ${Date.now() - t0}ms`);
   return result;
 }
 
-// One ffmpeg call does the whole check: read the stream banner for
+// Each FFmpeg attempt reads the stream banner for
 // resolution/fps, then decode a handful of frames and check whether the
 // picture is a uniform black/gray screen. signalstats YLOW/YHIGH are the
 // 10th/90th-percentile luma per frame: a dead feed has a tiny spread even
 // with compression noise, real content is well above 10.
-async function checkStream(url: string): Promise<StreamCheckResult> {
+async function checkStream(url: string, redirect: RedirectTarget | null): Promise<StreamCheckResult> {
   // ffmpeg has no '--' end-of-options terminator, so refuse anything that
   // isn't plainly http(s) — this is the option-injection guard.
   if (!/^https?:\/\//i.test(url)) return { streamUrl: url, status: 'offline', error: 'unsupported url' };
-  const args = [
+  // A short media probe is usually enough. Limit frame threading so a
+  // five-frame sample doesn't have to fill a long decoder pipeline.
+  const args = (input: string, analysisUs: number) => [
     '-hide_banner', '-v', 'info', '-nostats',
     '-rw_timeout', '2500000',
-    '-analyzeduration', '3000000',
+    '-analyzeduration', String(analysisUs),
     '-probesize', '5000000',
     // Deblocking only improves visual quality, which is irrelevant to a
     // stats-only check — skipping it cuts decode cost for free.
     '-skip_loop_filter', 'all',
-    '-i', url,
+    '-threads', '2', '-filter_threads', '2',
+    '-i', input,
     '-map', '0:v:0', '-an', '-sn', '-dn',
     '-frames:v', '5',
     // Downscale before signalstats: decode cost is fixed (the encoded frame
@@ -579,32 +591,55 @@ async function checkStream(url: string): Promise<StreamCheckResult> {
     '-f', 'null', '-',
   ];
   const t0 = Date.now();
-  const res = await runCheckProcess('ffmpeg', args, 30_000);
+  // Skip the duplicate provider request. A signed URL may have expired
+  // or be tied to the probing client, so only accept a complete positive
+  // result. Reserve time for the normal check on the original URL.
+  const target = redirect && redirect.expires > t0 ? redirect.target : null;
+  let res = await runCheckProcess('ffmpeg', args(target ?? url, 500_000), target ? 8000 : 30_000);
+  let result = classifyStream(url, res);
+  // Some streams have no advertised fps. Preserve confirmed video if
+  // a metadata retry fails or lands on a blank frame.
+  const confirmed = result.status === 'ok' ? result : null;
+  const remaining = () => 30_000 - (Date.now() - t0);
+  if (target && (result.status !== 'ok' || !result.fps) && !streamCheckCancelled && remaining() > 0) {
+    logDebug('[streamcheck]', 'retrying original URL after redirect');
+    res = await runCheckProcess('ffmpeg', args(url, 500_000), remaining());
+    result = classifyStream(url, res);
+  }
+  // Joining between keyframes can leave dimensions or fps out of the banner.
+  const incomplete = res.code === 0
+    ? !result.fps || !res.stdout.includes('lavfi.signalstats.YLOW=')
+    : /Could not find codec parameters|consider increasing.*analyzeduration/i.test(res.stderr);
+  if (incomplete && !res.timedOut && !streamCheckCancelled && remaining() > 0) {
+    logDebug('[streamcheck]', 'incomplete stream info, retrying with longer analysis');
+    const retry = classifyStream(url, await runCheckProcess('ffmpeg', args(url, 3_000_000), remaining()));
+    if (retry.status === 'ok' || result.status !== 'ok') result = retry;
+  }
+  if (confirmed && result.status !== 'ok') result = confirmed;
   const ms = Date.now() - t0;
-  let result: StreamCheckResult;
-  if (res.timedOut) {
-    result = { streamUrl: url, status: 'offline', error: 'timeout' };
-  } else if (res.code !== 0) {
-    result = { streamUrl: url, status: 'offline', error: `ffmpeg exit ${res.code ?? 'spawn-failed'}` };
-  } else {
-    const banner = parseStreamBanner(res.stderr);
-    if (!banner) {
-      result = { streamUrl: url, status: 'offline', error: 'no video stream' };
+  logInfo('[streamcheck]', `${result.status}${result.height ? ` ${result.height}p${result.fps ? ' ' + Math.round(result.fps) + 'fps' : ''}${result.hdr ? ' HDR' : ''}` : ''}${result.error ? ` (${result.error})` : ''} in ${ms}ms`);
+  return result;
+}
+
+function classifyStream(url: string, res: ProcResult): StreamCheckResult {
+  if (res.timedOut) return { streamUrl: url, status: 'offline', error: 'timeout' };
+  if (res.code !== 0) {
+    return { streamUrl: url, status: 'offline', error: `ffmpeg exit ${res.code ?? 'spawn-failed'}` };
+  }
+  const banner = parseStreamBanner(res.stderr);
+  if (!banner) return { streamUrl: url, status: 'offline', error: 'no video stream' };
+
+  // A single non-uniform frame confirms video. No usable pairs means blank.
+  let low: number | undefined;
+  for (const [, key, value] of res.stdout.matchAll(/lavfi\.signalstats\.(YLOW|YHIGH)=([\d.]+)/g)) {
+    if (key === 'YLOW') {
+      low = Number(value);
     } else {
-      const lows: number[] = [];
-      const highs: number[] = [];
-      for (const m of res.stdout.matchAll(/lavfi\.signalstats\.(YLOW|YHIGH)=([\d.]+)/g)) {
-        (m[1] === 'YLOW' ? lows : highs).push(Number(m[2]));
-      }
-      const frames = Math.min(lows.length, highs.length);
-      const blank = frames > 0
-        ? Array.from({ length: frames }, (_, i) => highs[i] - lows[i]).every(spread => spread <= 10)
-        : true; // connected and decoded nothing usable — treat as blank, not a false "ok"
-      result = { streamUrl: url, status: blank ? 'blank' : 'ok', width: banner.width, height: banner.height, fps: banner.fps, hdr: banner.hdr };
+      if (low !== undefined && Number(value) - low > 10) return { streamUrl: url, status: 'ok', ...banner };
+      low = undefined;
     }
   }
-  logInfo('[streamcheck]', `${url} -> ${result.status}${result.height ? ` ${result.height}p${result.fps ? ' ' + Math.round(result.fps) + 'fps' : ''}${result.hdr ? ' HDR' : ''}` : ''}${result.error ? ` (${result.error})` : ''} in ${ms}ms`);
-  return result;
+  return { streamUrl: url, status: 'blank', ...banner };
 }
 
 function initDB() {
@@ -976,29 +1011,35 @@ function registerIPC() {
     const stopped = () => streamCheckCancelled || sender.isDestroyed();
     let done = 0;
     try {
-      // Pass 1: concurrent redirect probes settle placeholder/HTTP-error
-      // channels. The rest stay 'pending' for pass 2.
-      const needsDecode: string[] = [];
+      // Queue decodes in probe completion order so a slow redirect can't
+      // stall FFmpeg. Only one video transfer may run at a time.
+      let decodeTail = Promise.resolve();
       let next = 0;
+      let settled = 0;
       const worker = async () => {
         while (next < urls.length && !stopped()) {
-          const i = next++;
-          const r = await probeRedirect(urls[i], abort.signal);
+          const url = urls[next++];
+          const result = await probeRedirect(url, abort.signal);
           if (stopped()) return;
-          if (r) { push(r); done++; } else needsDecode[i] = urls[i];
+          if (result && 'status' in result) {
+            push(result);
+            settled++;
+            done++;
+          } else {
+            decodeTail = decodeTail.then(async () => {
+              if (stopped()) return;
+              push({ streamUrl: url, status: 'checking' });
+              const decoded = await checkStream(url, result);
+              if (stopped()) return;
+              push(decoded);
+              done++;
+            });
+          }
         }
       };
       await Promise.all(Array.from({ length: Math.min(REDIRECT_PROBE_CONCURRENCY, urls.length) }, worker));
-      logInfo('[streamcheck]', `redirect pass: ${done}/${urls.length} settled in ${Date.now() - t0}ms`);
-
-      // Pass 2: full decode, strictly sequential — this one pulls real video
-      // and does count against the provider's connection limit.
-      for (const url of needsDecode.filter(Boolean)) {
-        if (stopped()) break;
-        push({ streamUrl: url, status: 'checking' });
-        push(await checkStream(url));
-        done++;
-      }
+      logInfo('[streamcheck]', `redirect pass: ${settled}/${urls.length} settled in ${Date.now() - t0}ms`);
+      await decodeTail;
     } finally {
       streamCheckActive = false;
       streamCheckChild = null;
