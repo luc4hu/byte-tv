@@ -213,6 +213,16 @@ export default function SettingsView({
     loadSettings();
   };
 
+  const handleToggleHidden = async (id: number, hidden: boolean) => {
+    try {
+      await window.electronAPI.setPlaylistHidden(id, hidden);
+      setPlaylists(prev => prev.map(p => (p.id === id ? { ...p, hidden: hidden ? 1 : 0 } : p)));
+      await onReloadChannels();
+    } catch (e) {
+      logToMain('error', 'handleToggleHidden:', String(e));
+    }
+  };
+
   const handleVideoPlayerChange = (value: 'mpv' | 'vlc') => {
     setVideoPlayer(value);
     window.electronAPI.setSetting('video_player', value);
@@ -259,11 +269,11 @@ export default function SettingsView({
             const lastRefreshed = formatLastRefreshed(p.last_refreshed);
             const expiry = p.type === 'xtream' ? formatExpiry(p.exp_date) : null;
             return (
-              <div key={p.id} className="playlist-item" data-id={p.id}>
+              <div key={p.id} className={`playlist-item${p.hidden ? ' hidden-playlist' : ''}`} data-id={p.id}>
                 <div className="playlist-item-info">
                   <span className="playlist-item-name">{p.name}</span>
                   <div className="playlist-item-meta">
-                    <span>{p.channel_count} channels</span>
+                    <span>{p.channel_count} channels{p.hidden ? ' \u00B7 hidden' : ''}</span>
                     {p.type === 'xtream'
                       ? <span>Xtream{expiry ? ` \u00B7 expires ${expiry}` : ''}</span>
                       : p.path ? <span>{p.path}</span> : null}
@@ -297,6 +307,9 @@ export default function SettingsView({
                       Edit
                     </button>
                   )}
+                  <button onClick={() => handleToggleHidden(p.id, !p.hidden)}>
+                    {p.hidden ? 'Unhide' : 'Hide'}
+                  </button>
                   <button className="delete-btn" onClick={() => handleDelete(p.id)}>
                     Delete
                   </button>

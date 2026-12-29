@@ -47,7 +47,11 @@ const migrations: Array<(db: DatabaseSync) => void> = [
       category_name TEXT PRIMARY KEY NOT NULL
     )`);
   },
-  // --- future migrations append here as v3, v4, ... ---
+  // --- v3: hidden playlists stay in settings but are left out of all channel views ---
+  (db) => {
+    db.exec('ALTER TABLE playlists ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0');
+  },
+  // --- future migrations append here as v4, v5, ... ---
 ];
 
 // Applies every migration the database hasn't seen yet, each in its own

@@ -22,6 +22,7 @@ export interface Playlist {
   channel_count: number;
   exp_date?: string | null;
   last_refreshed?: string | null;
+  hidden: number; // SQLite boolean: 1 = left out of all channel views
 }
 
 export interface XtreamUserInfo {
@@ -82,6 +83,7 @@ declare global {
       updateXtreamPlaylist: (id: number, name: string, serverUrl: string, username: string, password: string) => Promise<{ count: number }>;
       getPlaylists: () => Promise<Playlist[]>;
       deletePlaylist: (id: number) => Promise<void>;
+      setPlaylistHidden: (id: number, hidden: boolean) => Promise<void>;
       refreshPlaylist: (id: number) => Promise<{ count: number }>;
       onRefreshProgress: (callback: (progress: RefreshProgress) => void) => () => void;
       getChannels: () => Promise<Channel[]>;

@@ -294,7 +294,7 @@ export default function MainView({
   const emptyMessage = regexError
     ? `Invalid regex: ${regexError}`
     : allChannels.length === 0
-      ? 'No channels loaded. Open Settings to add a playlist.'
+      ? 'No channels loaded. Open Settings to add or unhide a playlist.'
       : searchQuery.trim()
         ? `No results for "${searchQuery.trim()}".`
         : viewMode === 'history' && !drillCategory

@@ -11,6 +11,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   updateXtreamPlaylist: (id: number, name: string, serverUrl: string, username: string, password: string) => ipcRenderer.invoke('playlists:updateXtream', id, name, serverUrl, username, password),
   getPlaylists: () => ipcRenderer.invoke('playlists:getAll'),
   deletePlaylist: (id: number) => ipcRenderer.invoke('playlists:delete', id),
+  setPlaylistHidden: (id: number, hidden: boolean) => ipcRenderer.invoke('playlists:setHidden', id, hidden),
   refreshPlaylist: (id: number) => ipcRenderer.invoke('playlists:refresh', id),
   onRefreshProgress: (callback: (progress: { playlistId: number; phase: string; percent?: number }) => void) => {
     const handler = (_event: Electron.IpcRendererEvent, progress: { playlistId: number; phase: string; percent?: number }) => callback(progress);

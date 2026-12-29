@@ -805,7 +805,7 @@ function registerIPC() {
 
   ipcMain.handle('playlists:getAll', () => {
     return db.prepare(`
-      SELECT p.id, p.name, p.path, p.type, p.added_date, p.exp_date, p.last_refreshed,
+      SELECT p.id, p.name, p.path, p.type, p.added_date, p.exp_date, p.last_refreshed, p.hidden,
              COUNT(c.id) as channel_count
       FROM playlists p
       LEFT JOIN channels c ON c.playlist_id = p.id
@@ -816,6 +816,10 @@ function registerIPC() {
 
   ipcMain.handle('playlists:delete', (_event, playlistId: number) => {
     db.prepare('DELETE FROM playlists WHERE id = ?').run(playlistId);
+  });
+
+  ipcMain.handle('playlists:setHidden', (_event, playlistId: number, hidden: boolean) => {
+    db.prepare('UPDATE playlists SET hidden = ? WHERE id = ?').run(hidden ? 1 : 0, playlistId);
   });
 
   ipcMain.handle('playlists:refresh', async (event, playlistId: number) => {
@@ -910,6 +914,7 @@ function registerIPC() {
       SELECT c.*, p.name as playlist_name
       FROM channels c
       LEFT JOIN playlists p ON c.playlist_id = p.id
+      WHERE COALESCE(p.hidden, 0) = 0
       ORDER BY c.id ASC
     `).all();
   });
