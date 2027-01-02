@@ -221,6 +221,35 @@ body {
   color: var(--text-main);
 }
 
+#vpn-toggle {
+  padding: 4px 8px;
+  border: 1px solid var(--border-color-light);
+  border-radius: 6px;
+  background: none;
+  color: var(--text-icon);
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: background 0.15s, color 0.15s;
+}
+
+#vpn-toggle:hover:not(:disabled) {
+  background: var(--bg-hover);
+  color: var(--text-main);
+}
+
+#vpn-toggle.active,
+#vpn-toggle.active:hover {
+  background: var(--bg-active);
+  color: var(--text-on-active);
+}
+
+#vpn-toggle:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
 #check-start {
   position: relative;
 }

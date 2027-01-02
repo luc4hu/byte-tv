@@ -61,6 +61,10 @@ export default function SettingsView({
   const [editXtreamLoading, setEditXtreamLoading] = useState(false);
   const [editXtreamError, setEditXtreamError] = useState('');
 
+  const [vpnPlaylistId, setVpnPlaylistId] = useState<number | null>(null);
+  const [vpnDomain, setVpnDomain] = useState('');
+  const [vpnError, setVpnError] = useState('');
+
   const loadSettings = useCallback(async () => {
     const [pl, player, flags, vlc, autoRefresh, version] = await Promise.all([
       window.electronAPI.getPlaylists(),
@@ -145,6 +149,7 @@ export default function SettingsView({
   const handleEditXtream = async (id: number) => {
     setShowUrlInput(false);
     setShowXtreamInput(false);
+    setVpnPlaylistId(null);
     setXtreamError('');
     setEditingXtreamId(id);
     setEditXtreamLoading(true);
@@ -185,6 +190,28 @@ export default function SettingsView({
     setEditXtreamLoading(false);
   };
 
+  const handleEditVpn = (playlist: Playlist) => {
+    setShowUrlInput(false);
+    setShowXtreamInput(false);
+    closeEditXtream();
+    setVpnPlaylistId(playlist.id);
+    setVpnDomain(playlist.vpn_domain ?? '');
+    setVpnError('');
+  };
+
+  const handleSaveVpn = async () => {
+    if (vpnPlaylistId == null) return;
+    try {
+      await window.electronAPI.setPlaylistVpnDomain(vpnPlaylistId, vpnDomain);
+      setVpnPlaylistId(null);
+      await onReloadChannels();
+      loadSettings();
+    } catch (e) {
+      logToMain('error', 'handleSaveVpn:', String(e));
+      setVpnError('Enter a domain like vpn.example.com or http://vpn.example.com:8080');
+    }
+  };
+
   const handleRefresh = async (id: number) => {
     setRefreshingIds(prev => new Set(prev).add(id));
     try {
@@ -209,6 +236,7 @@ export default function SettingsView({
 
   const handleDelete = async (id: number) => {
     await window.electronAPI.deletePlaylist(id);
+    if (vpnPlaylistId === id) setVpnPlaylistId(null);
     await onReloadChannels();
     loadSettings();
   };
@@ -277,6 +305,7 @@ export default function SettingsView({
                     {p.type === 'xtream'
                       ? <span>Xtream{expiry ? ` \u00B7 expires ${expiry}` : ''}</span>
                       : p.path ? <span>{p.path}</span> : null}
+                    {p.vpn_domain && <span>VPN {p.vpn_domain}</span>}
                     {lastRefreshed && <span>Refreshed {lastRefreshed}</span>}
                   </div>
                   {refreshProgress && (
@@ -310,6 +339,7 @@ export default function SettingsView({
                   <button onClick={() => handleToggleHidden(p.id, !p.hidden)}>
                     {p.hidden ? 'Unhide' : 'Hide'}
                   </button>
+                  <button onClick={() => handleEditVpn(p)}>VPN</button>
                   <button className="delete-btn" onClick={() => handleDelete(p.id)}>
                     Delete
                   </button>
@@ -319,9 +349,29 @@ export default function SettingsView({
           })}
         </div>
         <div className="playlist-add-actions">
-          <button id="add-url-btn" onClick={() => { setShowUrlInput(true); setShowXtreamInput(false); closeEditXtream(); setUrlValue(''); setPlaylistName(''); }}>Add URL</button>
-          <button id="add-xtream-btn" onClick={() => { setShowXtreamInput(true); setShowUrlInput(false); closeEditXtream(); setXtreamError(''); setPlaylistName(''); }}>Add Xtream</button>
+          <button id="add-url-btn" onClick={() => { setShowUrlInput(true); setShowXtreamInput(false); setVpnPlaylistId(null); closeEditXtream(); setUrlValue(''); setPlaylistName(''); }}>Add URL</button>
+          <button id="add-xtream-btn" onClick={() => { setShowXtreamInput(true); setShowUrlInput(false); setVpnPlaylistId(null); closeEditXtream(); setXtreamError(''); setPlaylistName(''); }}>Add Xtream</button>
         </div>
+        {vpnPlaylistId != null && (
+          <div className="xtream-input-form">
+            <p className="settings-hint">
+              VPN domain for {playlists.find(p => p.id === vpnPlaylistId)?.name}, used while the VPN toggle is on. Leave empty to remove it.
+            </p>
+            <input
+              type="text"
+              placeholder="http://vpn.example.com:8080"
+              value={vpnDomain}
+              onChange={e => setVpnDomain(e.target.value)}
+              onKeyDown={e => { if (e.key === 'Enter') handleSaveVpn(); }}
+              autoFocus
+            />
+            {vpnError && <span className="xtream-error">{vpnError}</span>}
+            <div className="xtream-input-actions">
+              <button className="xtream-confirm-btn" onClick={handleSaveVpn}>Save</button>
+              <button onClick={() => setVpnPlaylistId(null)}>Cancel</button>
+            </div>
+          </div>
+        )}
         {showUrlInput && (
           <div className="url-input-row">
             <input

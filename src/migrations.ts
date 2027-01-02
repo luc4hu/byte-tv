@@ -51,7 +51,11 @@ const migrations: Array<(db: DatabaseSync) => void> = [
   (db) => {
     db.exec('ALTER TABLE playlists ADD COLUMN hidden INTEGER NOT NULL DEFAULT 0');
   },
-  // --- future migrations append here as v4, v5, ... ---
+  // --- v4: optional per-playlist VPN domain, swapped in at request time ---
+  (db) => {
+    db.exec('ALTER TABLE playlists ADD COLUMN vpn_domain TEXT');
+  },
+  // --- future migrations append here as v5, v6, ... ---
 ];
 
 // Applies every migration the database hasn't seen yet, each in its own

@@ -9,6 +9,7 @@ contextBridge.exposeInMainWorld('electronAPI', {
   addXtreamPlaylist: (name: string, serverUrl: string, username: string, password: string) => ipcRenderer.invoke('playlists:addXtream', name, serverUrl, username, password),
   getXtreamPlaylistDetails: (id: number) => ipcRenderer.invoke('playlists:getXtreamDetails', id),
   updateXtreamPlaylist: (id: number, name: string, serverUrl: string, username: string, password: string) => ipcRenderer.invoke('playlists:updateXtream', id, name, serverUrl, username, password),
+  setPlaylistVpnDomain: (id: number, domain: string) => ipcRenderer.invoke('playlists:setVpnDomain', id, domain),
   getPlaylists: () => ipcRenderer.invoke('playlists:getAll'),
   deletePlaylist: (id: number) => ipcRenderer.invoke('playlists:delete', id),
   setPlaylistHidden: (id: number, hidden: boolean) => ipcRenderer.invoke('playlists:setHidden', id, hidden),

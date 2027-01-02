@@ -44,6 +44,7 @@ Styling in `src/index.css` uses CSS custom properties (dark theme is hardcoded v
 - **Hidden playlists**: `playlists.hidden` is toggled in settings (`playlists:setHidden`). `channels:getAll` filters hidden playlists out, so they disappear from every view; their channels, favourites and history stay in the DB, and they still refresh.
 - **Search**: Client-side multi-token AND matching against pre-built lowercase name arrays. Rendered in batches of 200 via IntersectionObserver infinite scroll.
 - **Favourites**: Right-click pops a native one-entry menu (`favourites:contextMenu` in main.ts) whose label reflects current state; the renderer toggles only if it's chosen. The card star is a read-only indicator. Stored as stream_url set in both SQLite and renderer memory. On Xtream refresh, favourite/history URLs are remapped by stream id (`remapStreamUrlReferences`) so credential changes don't lose them.
+- **VPN domain**: Optional `playlists.vpn_domain`, toggled globally by the `vpn_enabled` setting. The DB and renderer always hold the original URLs (favourites/history key on them); main.ts swaps the domain only when opening a stream, checking it, or refreshing a playlist.
 - **M3U parsing**: Extracts `tvg-logo`, `group-title` attributes and channel name from `#EXTINF:` lines.
 - **Playback**: Reuses a running mpv instance via `loadfile ... replace` over the IPC socket; spawns a new detached mpv otherwise. User-configurable flags come from the `mpv_flags` setting.
 

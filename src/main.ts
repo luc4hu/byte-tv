@@ -84,6 +84,7 @@ interface PlaylistRow {
   xtream_username: string | null;
   xtream_password: string | null;
   exp_date: string | null;
+  vpn_domain: string | null;
 }
 
 function parseM3U(content: string): Channel[] {
@@ -148,13 +149,92 @@ async function readResponseBody(
   return chunks.join('');
 }
 
+// --- VPN domain ---
+// The database always holds the original URLs: favourites and history are keyed
+// by stream_url, so the VPN domain is only swapped in right before a request.
+
+const URL_AUTHORITY_RE = /^(https?:)\/\/([^/?#@]*@)?([^/?#]+)/i;
+
+// Accepts "host", "host:port" or a full URL (only its origin is kept).
+function normalizeVpnDomain(input: string): string | null {
+  const value = input.trim();
+  if (!value) return null;
+  const hasScheme = /^[a-z][a-z\d+.-]*:\/\//i.test(value);
+  let parsed: URL;
+  try {
+    parsed = new URL(hasScheme ? value : `http://${value}`);
+  } catch {
+    throw new Error('Invalid VPN domain');
+  }
+  if (!/^https?:$/.test(parsed.protocol) || !parsed.hostname || parsed.username || parsed.password) {
+    throw new Error('Invalid VPN domain');
+  }
+  // Without a scheme keep the authority as typed: URL would drop an explicit :80.
+  return hasScheme ? parsed.origin : value.replace(/[/?#].*$/, '');
+}
+
+// A full origin replaces scheme, host and port. A bare host keeps the original
+// scheme, and the original port too unless it names its own.
+function applyVpnDomain(url: string, vpnDomain: string): string {
+  return url.replace(URL_AUTHORITY_RE, (_match, scheme: string, userInfo = '', host: string) => {
+    const full = vpnDomain.match(URL_AUTHORITY_RE);
+    if (full) return `${full[1]}//${userInfo}${full[3]}`;
+    const port = /:\d+$/.test(vpnDomain) ? '' : host.match(/:\d+$/)?.[0] ?? '';
+    return `${scheme}//${userInfo}${vpnDomain}${port}`;
+  });
+}
+
+function vpnEnabled(): boolean {
+  const row = db.prepare("SELECT value FROM settings WHERE key = 'vpn_enabled'").get() as { value: string } | undefined;
+  return row?.value === '1';
+}
+
+// URL to request for a playlist's own server, honouring the VPN toggle.
+function playlistRequestUrl(url: string, vpnDomain: string | null): string {
+  return vpnDomain && vpnEnabled() ? applyVpnDomain(url, vpnDomain) : url;
+}
+
+// Returns a lookup from stored stream URL to the URL to actually open. Takes
+// all URLs at once because stream_url isn't indexed: this is one table scan.
+function streamUrlResolver(urls: string[]): (url: string) => string {
+  if (!vpnEnabled()) return url => url;
+  const rows = db.prepare(`
+    SELECT c.stream_url, p.vpn_domain
+    FROM channels c
+    JOIN playlists p ON p.id = c.playlist_id
+    WHERE p.vpn_domain IS NOT NULL AND c.stream_url IN (SELECT value FROM json_each(?))
+  `).all(JSON.stringify(urls)) as { stream_url: string; vpn_domain: string }[];
+  const resolved = new Map(rows.map(r => [r.stream_url, applyVpnDomain(r.stream_url, r.vpn_domain)]));
+  return url => resolved.get(url) ?? url;
+}
+
+// Servers often generate M3U stream URLs from the requested host, so a playlist
+// downloaded through the VPN domain can come back pointing at it. Restore the
+// original URLs, otherwise favourites and history would no longer match.
+function restoreOriginalStreamUrls(channels: Channel[], playlistId: number, playlistUrl: string, requestUrl: string) {
+  const vpnHost = new URL(requestUrl).hostname;
+  const playlistOrigin = new URL(playlistUrl).origin;
+  const pathOf = (url: string) => url.replace(URL_AUTHORITY_RE, '');
+  const oldRows = db.prepare('SELECT stream_url FROM channels WHERE playlist_id = ?').all(playlistId) as { stream_url: string }[];
+  const oldByPath = new Map(oldRows.map(r => [pathOf(r.stream_url), r.stream_url]));
+  for (const ch of channels) {
+    if (!URL.canParse(ch.streamUrl) || new URL(ch.streamUrl).hostname !== vpnHost) continue;
+    const urlPath = pathOf(ch.streamUrl);
+    ch.streamUrl = oldByPath.get(urlPath) ?? `${playlistOrigin}${urlPath}`;
+  }
+}
+
+// `requestUrl` is where the API is queried (may be the VPN domain); the
+// returned stream URLs are always built from `serverUrl`.
 async function fetchXtreamChannels(
   serverUrl: string,
   username: string,
   password: string,
+  requestUrl = serverUrl,
 ): Promise<{ channels: Channel[]; expDate: string }> {
   const base = serverUrl.replace(/\/+$/, '');
-  const apiUrl = `${base}/player_api.php?username=${encodeURIComponent(username)}&password=${encodeURIComponent(password)}`;
+  const apiBase = requestUrl.replace(/\/+$/, '');
+  const apiUrl = `${apiBase}/player_api.php?username=${encodeURIComponent(username)}&password=${encodeURIComponent(password)}`;
 
   // Fire all three requests concurrently — they are independent, and the
   // categories/streams responses are only consumed after auth has been
@@ -778,7 +858,9 @@ function registerIPC() {
     if (!playlist) throw new Error('Playlist not found');
     if (playlist.type !== 'xtream') throw new Error('Playlist is not an Xtream playlist');
 
-    const { channels, expDate } = await fetchXtreamChannels(serverUrl, username, password);
+    const { channels, expDate } = await fetchXtreamChannels(
+      serverUrl, username, password, playlistRequestUrl(serverUrl, playlist.vpn_domain),
+    );
     logInfo(`[update:xtream:${playlist.name}] fetched ${channels.length} channels in ${Date.now() - t0}ms`);
 
     const normalizedUrl = serverUrl.replace(/\/+$/, '');
@@ -825,9 +907,13 @@ function registerIPC() {
     }
   });
 
+  ipcMain.handle('playlists:setVpnDomain', (_event, playlistId: number, domain: string) => {
+    db.prepare('UPDATE playlists SET vpn_domain = ? WHERE id = ?').run(normalizeVpnDomain(domain), playlistId);
+  });
+
   ipcMain.handle('playlists:getAll', () => {
     return db.prepare(`
-      SELECT p.id, p.name, p.path, p.type, p.added_date, p.exp_date, p.last_refreshed, p.hidden,
+      SELECT p.id, p.name, p.path, p.type, p.added_date, p.exp_date, p.last_refreshed, p.hidden, p.vpn_domain,
              COUNT(c.id) as channel_count
       FROM playlists p
       LEFT JOIN channels c ON c.playlist_id = p.id
@@ -863,11 +949,12 @@ function registerIPC() {
       }
     };
 
+    const requestUrl = playlistRequestUrl(playlist.path, playlist.vpn_domain);
     let channels: Channel[];
     let expDate = '';
     if (playlist.type === 'xtream') {
       report('downloading');
-      const result = await fetchXtreamChannels(playlist.path, playlist.xtream_username!, playlist.xtream_password!);
+      const result = await fetchXtreamChannels(playlist.path, playlist.xtream_username!, playlist.xtream_password!, requestUrl);
       channels = result.channels;
       expDate = result.expDate;
       logInfo(`[refresh:${playlist.name}] fetched ${channels.length} xtream channels in ${Date.now() - t0}ms`);
@@ -876,7 +963,7 @@ function registerIPC() {
       let content: string;
       if (isURL) {
         report('downloading');
-        const response = await net.fetch(playlist.path);
+        const response = await net.fetch(requestUrl);
         if (!response.ok) throw new Error(`Failed to fetch playlist: ${response.status}`);
         content = await readResponseBody(response, (pct) => report('downloading', pct));
         logInfo(`[refresh:${playlist.name}] fetched URL in ${Date.now() - t0}ms (${(content.length / 1024).toFixed(0)} KB)`);
@@ -887,6 +974,7 @@ function registerIPC() {
       report('parsing');
       const t1 = Date.now();
       channels = parseM3U(content);
+      if (requestUrl !== playlist.path) restoreOriginalStreamUrls(channels, playlistId, playlist.path, requestUrl);
       logInfo(`[refresh:${playlist.name}] parsed ${channels.length} channels in ${Date.now() - t1}ms`);
     }
 
@@ -942,11 +1030,12 @@ function registerIPC() {
   });
 
   ipcMain.handle('channels:play', async (_event, url: string, skipHistory = false) => {
+    const playUrl = streamUrlResolver([url])(url);
     const player = (db.prepare('SELECT value FROM settings WHERE key = ?').get('video_player') as { value: string } | undefined)?.value || 'mpv';
     if (player === 'vlc') {
-      await playVlc(url);
+      await playVlc(playUrl);
     } else {
-      await playMpv(url);
+      await playMpv(playUrl);
     }
 
     if (!skipHistory) {
@@ -1038,6 +1127,7 @@ function registerIPC() {
     const stopped = () => streamCheckCancelled || sender.isDestroyed();
     let done = 0;
     try {
+      const resolveUrl = streamUrlResolver(urls);
       // Queue decodes in probe completion order so a slow redirect can't
       // stall FFmpeg. Only one video transfer may run at a time.
       let decodeTail = Promise.resolve();
@@ -1047,19 +1137,20 @@ function registerIPC() {
       const worker = async () => {
         while (next < urls.length && !stopped()) {
           const url = urls[next++];
-          const result = await probeRedirect(url, abort.signal);
+          const requestUrl = resolveUrl(url);
+          const result = await probeRedirect(requestUrl, abort.signal);
           if (stopped()) return;
           if (result && 'status' in result) {
-            push(result);
+            push({ ...result, streamUrl: url });
             settled++;
             done++;
           } else {
             decodeTail = decodeTail.then(async () => {
               if (stopped()) return;
               push({ streamUrl: url, status: 'checking' });
-              const decoded = await checkStream(url, result);
+              const decoded = await checkStream(requestUrl, result);
               if (stopped()) return;
-              push(decoded);
+              push({ ...decoded, streamUrl: url });
               done++;
             });
             // Probing an entire live playlist up front lets signed targets

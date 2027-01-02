@@ -32,6 +32,8 @@ export default function App() {
   const [searchQuery, setSearchQuery] = useState('');
   const [searchMode, setSearchMode] = useState<SearchMode>('plain');
   const [stripSuperscript, setStripSuperscript] = useState(false);
+  const [vpnEnabled, setVpnEnabled] = useState(false);
+  const [hasVpnDomain, setHasVpnDomain] = useState(false);
   const [drillCategory, setDrillCategory] = useState<string | null>(null);
   const [debugText, setDebugText] = useState('');
   const searchInputRef = useRef<HTMLInputElement>(null);
@@ -45,13 +47,15 @@ export default function App() {
   const loadChannels = useCallback(async () => {
     try {
       const t0 = performance.now();
-      const [channels, favUrls, favCategories, histUrls, stripSetting, searchModeSetting] = await Promise.all([
+      const [channels, favUrls, favCategories, histUrls, stripSetting, searchModeSetting, vpnSetting, playlists] = await Promise.all([
         window.electronAPI.getChannels(),
         window.electronAPI.getFavourites(),
         window.electronAPI.getFavouriteCategories(),
         window.electronAPI.getHistory(),
         window.electronAPI.getSetting('strip_superscript'),
         window.electronAPI.getSetting('search_mode'),
+        window.electronAPI.getSetting('vpn_enabled'),
+        window.electronAPI.getPlaylists(),
       ]);
       console.log(`[renderer] getChannels + getFavourites + getHistory: ${performance.now() - t0}ms`);
 
@@ -61,6 +65,8 @@ export default function App() {
       setHistoryUrls(histUrls);
       setStripSuperscript(stripSetting === '1');
       setSearchMode(searchModeSetting === 'regex' ? 'regex' : 'plain');
+      setVpnEnabled(vpnSetting === '1');
+      setHasVpnDomain(playlists.some(p => p.vpn_domain));
       setDebugText(`${channels.length} channels loaded`);
       console.log(`[renderer] total loadChannels: ${performance.now() - t0}ms`);
     } catch (e) {
@@ -308,6 +314,12 @@ export default function App() {
     });
   }, []);
 
+  const toggleVpn = () => {
+    const next = !vpnEnabled;
+    setVpnEnabled(next);
+    void window.electronAPI.setSetting('vpn_enabled', next ? '1' : '0');
+  };
+
   const handleSearchChange = useCallback((query: string) => {
     setSearchQuery(query);
     void window.electronAPI.appendSearch(query).catch((error) => {
@@ -377,6 +389,20 @@ export default function App() {
               /{checkResults.size}
             </span>
           )}
+          <button
+            id="vpn-toggle"
+            className={vpnEnabled && hasVpnDomain ? 'active' : ''}
+            aria-pressed={vpnEnabled && hasVpnDomain}
+            disabled={!hasVpnDomain}
+            title={!hasVpnDomain
+              ? 'Add a VPN domain to a playlist in Settings first'
+              : vpnEnabled
+                ? 'Using VPN domains — click for the normal ones'
+                : 'Using normal domains — click for the VPN ones'}
+            onClick={toggleVpn}
+          >
+            VPN
+          </button>
           <button
             id="check-start"
             title={

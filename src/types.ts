@@ -23,6 +23,7 @@ export interface Playlist {
   exp_date?: string | null;
   last_refreshed?: string | null;
   hidden: number; // SQLite boolean: 1 = left out of all channel views
+  vpn_domain?: string | null;
 }
 
 export interface XtreamUserInfo {
@@ -81,6 +82,7 @@ declare global {
       addXtreamPlaylist: (name: string, serverUrl: string, username: string, password: string) => Promise<{ playlistId: number; count: number }>;
       getXtreamPlaylistDetails: (id: number) => Promise<XtreamPlaylistDetails>;
       updateXtreamPlaylist: (id: number, name: string, serverUrl: string, username: string, password: string) => Promise<{ count: number }>;
+      setPlaylistVpnDomain: (id: number, domain: string) => Promise<void>;
       getPlaylists: () => Promise<Playlist[]>;
       deletePlaylist: (id: number) => Promise<void>;
       setPlaylistHidden: (id: number, hidden: boolean) => Promise<void>;
