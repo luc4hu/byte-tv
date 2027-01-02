@@ -443,22 +443,32 @@ function runCheckProcess(cmd: string, args: string[], killAfterMs: number): Prom
     let stdout = '';
     let stderr = '';
     let timedOut = false;
+    let stoppedOnPicture = false;
     let settled = false;
     const timer = setTimeout(() => {
       timedOut = true;
       child.kill('SIGKILL');
     }, killAfterMs);
-    child.stdout?.on('data', (d) => { stdout += d; });
+    child.stdout?.on('data', (d) => {
+      stdout += d;
+      // One detailed frame is conclusive. Blank frames still need the whole
+      // sample. Wait for close before letting the next transfer start.
+      if (!child.killed && !timedOut && hasPicture(stdout) && parseStreamBanner(stderr)?.fps) {
+        stoppedOnPicture = child.kill('SIGKILL');
+      }
+    });
     child.stderr?.on('data', (d) => { stderr += d; });
     // 'error' (e.g. ENOENT) is not followed by 'close' when the spawn itself
     // failed, hence the settled guard covering both paths.
-    const finish = (code: number | null) => {
+    const finish = (code: number | null, signal?: NodeJS.Signals | null) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
       if (streamCheckChild === child) streamCheckChild = null;
-      logDebug('[streamcheck:proc]', `${cmd} exit code=${code ?? 'spawn-failed'}${timedOut ? ' (killed: timeout)' : ''} in ${Date.now() - t0}ms`);
-      resolve({ code, stdout, stderr, timedOut });
+      const confirmed = stoppedOnPicture && signal === 'SIGKILL';
+      const outcome = confirmed ? 'picture confirmed' : timedOut ? 'timeout' : `exit code=${code ?? 'spawn-failed'}`;
+      logDebug('[streamcheck:proc]', `${cmd} ${outcome} in ${Date.now() - t0}ms`);
+      resolve({ code: confirmed ? 0 : code, stdout, stderr, timedOut });
     };
     child.on('error', () => finish(null));
     child.on('close', finish);
@@ -486,7 +496,10 @@ function parseStreamBanner(stderr: string): StreamBanner | null {
     if (!/Stream #\d+:\d+.*Video:/.test(line) || line.includes('q=')) continue;
     // {2,5} digits excludes the mpegts PID marker some inputs prepend, e.g.
     // "Stream #0:0[0x100]: Video: ..." — "0x100" would otherwise match first.
-    const dims = line.match(/(\d{2,5})x(\d{2,5})/);
+    // Joining between keyframes can leave the input banner without a size.
+    // showinfo runs before scaling and reports the decoded picture's size.
+    const dims = line.match(/(\d{2,5})x(\d{2,5})/)
+      ?? stderr.match(/\[Parsed_showinfo_\d+ @ .*?\].*?\bs:(\d{2,5})x(\d{2,5})\b/);
     if (!dims) continue;
     const fpsMatch = line.match(/([\d.]+)\s*fps/);
     // Colour tags live in the pix_fmt parens, e.g. "yuv420p10le(tv,
@@ -494,7 +507,8 @@ function parseStreamBanner(stderr: string): StreamBanner | null {
     // Only the transfer function is conclusive: smpte2084 = PQ/HDR10,
     // arib-std-b67 = HLG. bt2020 primaries and 10-bit depth are not used, since
     // real feeds ship 10-bit HEVC tagged bt709 (SDR) and would false-positive.
-    const hdr = /\b(?:smpte2084|arib-std-b67)\b/.test(line);
+    const hdr = /\b(?:smpte2084|arib-std-b67)\b/.test(line)
+      || /\[Parsed_showinfo_\d+ @ .*?\].*?\bcolor_trc:(?:smpte2084|arib-std-b67)\b/.test(stderr);
     return {
       width: Number(dims[1]),
       height: Number(dims[2]),
@@ -587,7 +601,8 @@ async function checkStream(url: string, redirect: RedirectTarget | null): Promis
     // so shrinking first cuts that cost with no measurable loss of accuracy
     // (verified against real detailed content and a blank feed down to 80px;
     // below ~320px timing stops improving and can even regress).
-    '-vf', 'scale=640:-2,signalstats,metadata=mode=print:file=-',
+    // Print stats immediately so we can stop on the first positive frame.
+    '-vf', 'showinfo=checksum=0,scale=640:-2,signalstats,metadata=mode=print:file=-:direct=1',
     '-f', 'null', '-',
   ];
   const t0 = Date.now();
@@ -595,7 +610,10 @@ async function checkStream(url: string, redirect: RedirectTarget | null): Promis
   // or be tied to the probing client, so only accept a complete positive
   // result. Reserve time for the normal check on the original URL.
   const target = redirect && redirect.expires > t0 ? redirect.target : null;
-  let res = await runCheckProcess('ffmpeg', args(target ?? url, 500_000), target ? 8000 : 30_000);
+  // Only the speculative attempt gets a very short analysis window. The
+  // original URL keeps the full probe if metadata or video is inconclusive.
+  const firstArgs = target ? args(target, 20_000) : args(url, 500_000);
+  let res = await runCheckProcess('ffmpeg', firstArgs, target ? 8000 : 30_000);
   let result = classifyStream(url, res);
   // Some streams have no advertised fps. Preserve confirmed video if
   // a metadata retry fails or lands on a blank frame.
@@ -629,17 +647,21 @@ function classifyStream(url: string, res: ProcResult): StreamCheckResult {
   const banner = parseStreamBanner(res.stderr);
   if (!banner) return { streamUrl: url, status: 'offline', error: 'no video stream' };
 
-  // A single non-uniform frame confirms video. No usable pairs means blank.
+  return { streamUrl: url, status: hasPicture(res.stdout) ? 'ok' : 'blank', ...banner };
+}
+
+function hasPicture(stdout: string): boolean {
+  // Only process complete lines. A pipe read can split either value.
   let low: number | undefined;
-  for (const [, key, value] of res.stdout.matchAll(/lavfi\.signalstats\.(YLOW|YHIGH)=([\d.]+)/g)) {
+  for (const [, key, value] of stdout.matchAll(/lavfi\.signalstats\.(YLOW|YHIGH)=([\d.]+)\r?\n/g)) {
     if (key === 'YLOW') {
       low = Number(value);
     } else {
-      if (low !== undefined && Number(value) - low > 10) return { streamUrl: url, status: 'ok', ...banner };
+      if (low !== undefined && Number(value) - low > 10) return true;
       low = undefined;
     }
   }
-  return { streamUrl: url, status: 'blank', ...banner };
+  return false;
 }
 
 function initDB() {
@@ -1019,6 +1041,7 @@ function registerIPC() {
       // Queue decodes in probe completion order so a slow redirect can't
       // stall FFmpeg. Only one video transfer may run at a time.
       let decodeTail = Promise.resolve();
+      const lookahead: Promise<void>[] = [];
       let next = 0;
       let settled = 0;
       const worker = async () => {
@@ -1039,6 +1062,11 @@ function registerIPC() {
               push(decoded);
               done++;
             });
+            // Probing an entire live playlist up front lets signed targets
+            // expire before their turn. Allow two extra batches beyond the
+            // workers' own slots. Placeholder results never take a slot.
+            lookahead.push(decodeTail);
+            if (lookahead.length > 2 * REDIRECT_PROBE_CONCURRENCY) await lookahead.shift();
           }
         }
       };
